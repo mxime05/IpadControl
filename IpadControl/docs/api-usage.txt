@@ -1,0 +1,202 @@
+================================================================================
+ AETHER DECK — Guide d'utilisation du helper d'API (src/lib/api.ts)
+================================================================================
+
+Ce projet inclut un petit helper `callApi` pour faire des requêtes HTTP
+simplement, attendre la réponse, et utiliser les données reçues.
+
+Fichier : src/lib/api.ts
+
+--------------------------------------------------------------------------------
+ 1. IMPORT
+--------------------------------------------------------------------------------
+
+    import { callApi, ApiError } from "@/lib/api";
+
+--------------------------------------------------------------------------------
+ 2. EXEMPLE LE PLUS SIMPLE (GET)
+--------------------------------------------------------------------------------
+
+    // On précise le type de la réponse entre <>
+    type User = { id: number; name: string; email: string };
+
+    async function loadUser() {
+      const user = await callApi<User>("https://jsonplaceholder.typicode.com/users/1");
+      console.log(user.name); // ← la réponse est déjà parsée en JSON
+      return user;
+    }
+
+`await` met l'exécution en pause jusqu'à ce que la réponse arrive.
+Quand la promesse résout, `user` contient l'objet typé.
+
+--------------------------------------------------------------------------------
+ 3. POST AVEC UN BODY JSON
+--------------------------------------------------------------------------------
+
+    type CreatedPost = { id: number; title: string };
+
+    const post = await callApi<CreatedPost>(
+      "https://jsonplaceholder.typicode.com/posts",
+      {
+        method: "POST",
+        body: { title: "Hello", userId: 1 },   // ← auto JSON.stringify
+      },
+    );
+
+Pas besoin d'écrire `JSON.stringify` ni `Content-Type: application/json` :
+le helper le fait pour toi dès qu'un `body` (objet) est passé.
+
+--------------------------------------------------------------------------------
+ 4. QUERY PARAMS (?clé=valeur)
+--------------------------------------------------------------------------------
+
+    const results = await callApi("https://api.example.com/search", {
+      query: { q: "stream deck", page: 2, includeArchived: false },
+    });
+    // → https://api.example.com/search?q=stream+deck&page=2&includeArchived=false
+
+Les valeurs `undefined` / `null` sont ignorées automatiquement.
+
+--------------------------------------------------------------------------------
+ 5. HEADERS (auth, etc.)
+--------------------------------------------------------------------------------
+
+    const data = await callApi("https://api.example.com/private", {
+      headers: {
+        Authorization: "Bearer mon_token",
+        "X-Client": "aether-deck",
+      },
+    });
+
+⚠️ Ne mets JAMAIS de clé d'API secrète directement dans le code front.
+Le navigateur peut la lire. Pour les vraies clés privées : utilise une
+server function TanStack (voir section 9).
+
+--------------------------------------------------------------------------------
+ 6. GESTION DES ERREURS
+--------------------------------------------------------------------------------
+
+En cas de réponse non-2xx ou de panne réseau, le helper lève une `ApiError` :
+
+    try {
+      const user = await callApi<User>("https://api.example.com/users/42");
+      console.log(user);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        console.error("Status :", err.status);  // ex: 404
+        console.error("Message:", err.message); // ex: "HTTP 404 Not Found"
+        console.error("Body   :", err.body);    // payload JSON renvoyé par l'API
+      } else {
+        console.error("Erreur inattendue", err);
+      }
+    }
+
+Codes spéciaux :
+  - status = 0 → erreur réseau, CORS, ou timeout (request annulée)
+
+--------------------------------------------------------------------------------
+ 7. TIMEOUT & ABORT
+--------------------------------------------------------------------------------
+
+Timeout par défaut : 15 000 ms. Configurable :
+
+    await callApi("https://slow.example.com", { timeoutMs: 3000 });
+
+Annulation manuelle (utile dans un useEffect React) :
+
+    useEffect(() => {
+      const ctrl = new AbortController();
+      callApi<User>("https://api.example.com/me", { signal: ctrl.signal })
+        .then(setUser)
+        .catch(() => {}); // ignore l'erreur si annulé
+      return () => ctrl.abort(); // ← cancel quand le composant unmount
+    }, []);
+
+--------------------------------------------------------------------------------
+ 8. UTILISATION DANS UN COMPOSANT REACT
+--------------------------------------------------------------------------------
+
+Petit pattern complet avec état de chargement, données et erreur :
+
+    import { useEffect, useState } from "react";
+    import { callApi, ApiError } from "@/lib/api";
+
+    type Joke = { id: string; value: string };
+
+    export function JokeBox() {
+      const [joke, setJoke] = useState<Joke | null>(null);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState<string | null>(null);
+
+      useEffect(() => {
+        const ctrl = new AbortController();
+        setLoading(true);
+
+        callApi<Joke>("https://api.chucknorris.io/jokes/random", {
+          signal: ctrl.signal,
+        })
+          .then((data) => {
+            setJoke(data);
+            setError(null);
+          })
+          .catch((err) => {
+            if (err instanceof ApiError) setError(err.message);
+          })
+          .finally(() => setLoading(false));
+
+        return () => ctrl.abort();
+      }, []);
+
+      if (loading) return <p>Chargement…</p>;
+      if (error)   return <p>Erreur : {error}</p>;
+      return <p>{joke?.value}</p>;
+    }
+
+--------------------------------------------------------------------------------
+ 9. APPELER UNE API AVEC UNE CLÉ SECRÈTE (server-side)
+--------------------------------------------------------------------------------
+
+Pour cacher une clé d'API, fais l'appel côté serveur via une server function
+TanStack Start. Le client appelle ta fonction, la fonction appelle l'API
+externe avec la clé qui reste sur le serveur.
+
+    // src/lib/openai.functions.ts
+    import { createServerFn } from "@tanstack/react-start";
+    import { callApi } from "@/lib/api";
+
+    export const askAI = createServerFn({ method: "POST" })
+      .inputValidator((input: { prompt: string }) => input)
+      .handler(async ({ data }) => {
+        const apiKey = process.env.OPENAI_API_KEY!;
+        return callApi<{ choices: { text: string }[] }>(
+          "https://api.openai.com/v1/completions",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: { model: "gpt-4o-mini", prompt: data.prompt },
+          },
+        );
+      });
+
+    // dans un composant
+    import { useServerFn } from "@tanstack/react-start";
+    const ask = useServerFn(askAI);
+    const result = await ask({ data: { prompt: "Salut !" } });
+
+--------------------------------------------------------------------------------
+ 10. RÉSUMÉ DES OPTIONS (ApiOptions)
+--------------------------------------------------------------------------------
+
+    method      "GET" | "POST" | "PUT" | "PATCH" | "DELETE"   (def. "GET")
+    body        objet, string, FormData ou Blob               (auto JSON)
+    headers     Record<string, string>
+    query       Record<string, string|number|boolean|null>    (-> ?a=1&b=2)
+    timeoutMs   number                                        (def. 15000)
+    signal      AbortSignal externe (pour annulation manuelle)
+
+    Retour      Promise<T>  — T = le type que tu passes à callApi<T>(...)
+    Erreurs     ApiError { message, status, body }
+
+================================================================================
+ Fin du guide. Bon code !
+================================================================================
